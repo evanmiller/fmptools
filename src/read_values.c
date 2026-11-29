@@ -157,7 +157,26 @@ static chunk_status_t process_value(fmp_chunk_t *chunk, fmp_read_values_ctx_t *c
     int long_string = 0;
     size_t column_index = 0;
     size_t repetition = 1;
-    if (path_is_column_data(chunk)) {
+    const unsigned char *value = chunk->data.bytes;
+    size_t value_len = chunk->data.len;
+    if (chunk->type == FMP_CHUNK_DATA_SIMPLE && chunk->path_level >= 3 &&
+            chunk->code >= 0x10 && chunk->code <= 0x15) {
+        /* Compact value carrying a three-byte key: [0x80 | hi][lo][repetition],
+         * where column = ((hi & 0x7F) << 8 | lo) + 0x80. Field-ref chunks use a
+         * two-byte key that only reaches column 255, so FileMaker stores the
+         * repetitions of later columns here, as a value instead of a reference.
+         * See the 0x10-0x17 family in HACKING. */
+        if (value_len < 3)
+            return CHUNK_NEXT;
+        if (!(value[0] & 0x80))
+            return CHUNK_NEXT;
+        column_index = (((size_t)(value[0] & 0x7F) << 8) | value[1]) + 0x80;
+        repetition = value[2];
+        if (column_index > ctx->num_columns || repetition < 1)
+            return CHUNK_NEXT;
+        value += 3;
+        value_len -= 3;
+    } else if (path_is_column_data(chunk)) {
         fmp_data_t *column_path = path_at(chunk, chunk->path_level-1);
         decode_column_key(chunk, path_value(chunk, column_path), column_path->len,
                 ctx->num_columns, &column_index, &repetition);
@@ -211,7 +230,7 @@ static chunk_status_t process_value(fmp_chunk_t *chunk, fmp_read_values_ctx_t *c
         append_separators(ctx, repetition - 1);
         ctx->have_value = 1;
     }
-    append_bytes(&ctx->raw_buf, &ctx->raw_capacity, &ctx->raw_used, chunk->data.bytes, chunk->data.len);
+    append_bytes(&ctx->raw_buf, &ctx->raw_capacity, &ctx->raw_used, value, value_len);
     ctx->last_row = row;
     ctx->last_column = column_index;
     ctx->last_repetition = repetition;
@@ -259,7 +278,8 @@ static chunk_status_t handle_chunk_read_values_v7(fmp_chunk_t *chunk, fmp_read_v
         return CHUNK_DONE;
     if (path_value(chunk, path_at(chunk, 0)) < ctx->target_table_index + 128)
         return CHUNK_NEXT;
-    if (chunk->type != FMP_CHUNK_FIELD_REF_SIMPLE && chunk->type != FMP_CHUNK_DATA_SEGMENT)
+    if (chunk->type != FMP_CHUNK_FIELD_REF_SIMPLE && chunk->type != FMP_CHUNK_DATA_SEGMENT &&
+            !(chunk->type == FMP_CHUNK_DATA_SIMPLE && chunk->code >= 0x10 && chunk->code <= 0x15))
         return CHUNK_NEXT;
 
     int first = 0;
